@@ -1,14 +1,15 @@
-"""Rule-based, multi-turn task-oriented dialogue manager for Group 152."""
+"""Multi-turn task-oriented dialogue manager for Group 152."""
+from datetime import date
 import re
-from .data import MockBankingService
-from .transaction_handler import TransactionHandler
+from .data import MockBankingService, TRANSACTIONS
+from .reason_classifier import ReasonClassifier
 
 REASONS = {
     "unauthorized": ["unauthorized", "not mine", "did not make", "didn't make", "without my permission", "fraud"],
     "duplicate": ["duplicate", "charged twice", "twice", "double charged"],
     "wrong_amount": ["wrong amount", "incorrect amount", "overcharged", "amount is wrong"],
-    "goods_not_received": ["not received", "never arrived", "didn't receive", "did not receive", "not delivered"],
     "refund_not_received": ["refund not received", "refund has not arrived", "refunded but not received"],
+    "goods_not_received": ["not received", "never arrived", "didn't receive", "did not receive", "not delivered"],
 }
 
 class CardDisputeAssistant:
@@ -16,15 +17,50 @@ class CardDisputeAssistant:
     def __init__(self, customer_id="CUST001", service=None):
         self.customer_id = customer_id
         self.service = service or MockBankingService()
-        self.transaction_handler = TransactionHandler(self.customer_id, self.service)
+        self.reason_classifier = ReasonClassifier()
         self.reset()
 
     def reset(self):
         self.state = {
             "stage": "search", "selected_transaction": None, "candidates": [],
-            "reason": None, "pending_confirmation": False, "last_result": None,
+            "reason": None, "reason_description": None, "pending_confirmation": False, "last_result": None,
             "search_filters": {}
         }
+
+    def _extract_filters(self, text):
+        """Extract every supported field found in one message; filters are combined."""
+        result = {}
+        txn = re.search(r"\bTXN\d{4,}\b", text, re.I)
+        if txn:
+            result["transaction_id"] = txn.group(0).upper()
+        last4 = re.search(r"(?:card|ending|last\s*4|xxxx)[^\d]*(\d{4})", text, re.I)
+        if last4:
+            result["card_last4"] = last4.group(1)
+        date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+        if date_match:
+            try:
+                date.fromisoformat(date_match.group(1))
+            except ValueError:
+                raise ValueError("The date must be a real calendar date in YYYY-MM-DD format.")
+            result["date"] = date_match.group(1)
+        amount = re.search(r"(?:₹|INR|Rs\.?(?:\s*))\s*(-?[\d,]+(?:\.\d{1,2})?)", text, re.I)
+        if amount:
+            value = float(amount.group(1).replace(",", ""))
+            if value <= 0:
+                raise ValueError("The transaction amount must be greater than zero.")
+            result["amount"] = value
+        lower = text.lower()
+        known = sorted({t.merchant for t in TRANSACTIONS}, key=len, reverse=True)
+        for merchant in known:
+            if merchant.lower() in lower:
+                result["merchant"] = merchant
+                break
+        return result
+
+    def _transaction_summary(self, txn, index=None):
+        prefix = f"{index}. " if index is not None else ""
+        return (f"{prefix}{txn.transaction_id} — {txn.merchant}, {txn.currency} {txn.amount:.2f}, "
+                f"{txn.date}, card ending {txn.card_last4}, status {txn.status}")
 
     def _review(self):
         txn = self.state["selected_transaction"]
@@ -34,16 +70,79 @@ class CardDisputeAssistant:
                 f"Your description: {self.state['reason_description']}\n"
                 "Shall I submit this dispute? Reply YES to confirm or NO to cancel. "
                 "You may also say 'change reason to ...' before confirming.")
-        
+
+    def _search(self, text):
+        try:
+            filters = self._extract_filters(text)
+        except ValueError as exc:
+            return str(exc) + " Please correct the date or amount and try again."
+        if not filters:
+            return ("Please provide at least one searchable detail: transaction ID (for example TXN1001), "
+                    "known merchant, amount (INR/₹), date (YYYY-MM-DD), or card's last four digits.")
+        self.state["search_filters"] = filters
+        try:
+            matches = self.service.find_transactions(self.customer_id, **filters)
+        except Exception as exc:
+            return f"The transaction lookup service is temporarily unavailable ({type(exc).__name__}). Please try again."
+        if not matches:
+            return ("I could not find a matching transaction in this synthetic account. "
+                    "Please check the supplied details; you can correct them and search again. No dispute was created.")
+        self.state["candidates"] = matches
+        if len(matches) > 1:
+            self.state["stage"] = "choose"
+            lines = ["I found more than one matching transaction. Which one do you want to dispute?"]
+            lines.extend(self._transaction_summary(t, i) for i, t in enumerate(matches, 1))
+            lines.append("Reply with the list number or exact transaction ID. You can also provide more details to narrow the list.")
+            return "\n".join(lines)
+        self.state["selected_transaction"] = matches[0]
+        self.state["stage"] = "reason"
+        return ("I found this transaction:\n" + self._transaction_summary(matches[0]) +
+                "\nWhat is the reason for disputing it?")
+
+    def _choose(self, text):
+        candidates = self.state["candidates"]
+        txn_id = re.search(r"\bTXN\d{4,}\b", text, re.I)
+        selected = None
+        if txn_id:
+            selected = next((t for t in candidates if t.transaction_id.lower() == txn_id.group(0).lower()), None)
+        if selected is None:
+            number = re.fullmatch(r"\s*(?:option\s*)?(\d+)\s*\.?\s*", text, re.I)
+            if number:
+                idx = int(number.group(1)) - 1
+                if 0 <= idx < len(candidates):
+                    selected = candidates[idx]
+        if selected is None:
+            try:
+                filters = self._extract_filters(text)
+            except ValueError as exc:
+                return str(exc)
+            if filters:
+                try:
+                    refined = self.service.find_transactions(self.customer_id, **filters)
+                except Exception as exc:
+                    return f"The lookup service failed while narrowing the choices ({type(exc).__name__}). Please try again."
+                refined = [t for t in refined if t in candidates]
+                if len(refined) == 1:
+                    selected = refined[0]
+                elif len(refined) > 1:
+                    self.state["candidates"] = refined
+                    return "That still matches multiple transactions. Please give the transaction ID or list number."
+        if selected is None:
+            return "I couldn't identify that choice. Please enter a valid list number or one of the transaction IDs shown, or add a detail to narrow the choices."
+        self.state["selected_transaction"] = selected
+        self.state["candidates"] = []
+        self.state["stage"] = "reason"
+        return "Selected:\n" + self._transaction_summary(selected) + "\nWhat is the reason for disputing it?"
+
     def _normalize_reason(self, text):
-         other = re.match(r"^other\s*:\s*(.+)$", text.strip(), re.I)
+        other = re.match(r"^other\s*:\s*(.+)$", text.strip(), re.I)
         if other:
             description = other.group(1).strip()
             return "other" if len(description) >= 8 else None
         return self.reason_classifier.classify(text)
 
     def _reason(self, text):
-           reason = self._normalize_reason(text)
+        reason = self._normalize_reason(text)
         if not reason:
             return ("Please explain the reason in a little more detail. Examples include unauthorized use, "
                     "a duplicate charge, an incorrect amount, goods not received, or a refund not received. "
@@ -55,7 +154,7 @@ class CardDisputeAssistant:
         return self._review()
 
     def _confirm(self, text):
-           low = text.strip().lower()
+        low = text.strip().lower()
         if low in {"no", "n", "cancel", "don't submit", "do not submit"}:
             self.reset()
             return "The dispute was cancelled. No case was created. You can start again with transaction details."
@@ -115,14 +214,16 @@ class CardDisputeAssistant:
             self.state["stage"] = "search"
             self.state["selected_transaction"] = None
             self.state["reason"] = None
+            self.state["reason_description"] = None
             self.state["candidates"] = []
+            self.state["search_filters"] = {}
             self.state["pending_confirmation"] = False
             return "I cleared the previous transaction and its reason. Please provide the other transaction's details."
         stage = self.state["stage"]
         if stage == "search":
-            return self.transaction_handler._search(text, self.state)
+            return self._search(text)
         if stage == "choose":
-            return self.transaction_handler._choose(text, self.state)
+            return self._choose(text)
         if stage == "reason":
             return self._reason(text)
         if stage == "confirm":
